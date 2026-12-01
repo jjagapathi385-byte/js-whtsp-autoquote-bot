@@ -2,7 +2,11 @@
 // It does ONE job: watch the group and forward plain-text events to the Flask app, and post PDFs to the
 // group when Flask asks. No quote logic here. Attachments are dropped (never downloaded or forwarded).
 import makeWASocket, {
-  useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestWaWebVersion,
+  fetchLatestBaileysVersion,
+  Browsers,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcodeTerminal from 'qrcode-terminal';
@@ -44,6 +48,9 @@ const log = pino({ level: 'warn' });
 const say = (...a) => console.log(new Date().toISOString(), ...a);
 let sock = null;
 let connected = false;
+let startingPromise = null;
+let reconnectTimer = null;
+let lastKnownVersion = null;
 const book = new ContactBook();                 // saved contact names, kept on the volume so a restart does not lose them
 const CONTACTS_FILE = path.join(path.dirname(AUTH_DIR), 'contacts.json');
 try { book.load(JSON.parse(fs.readFileSync(CONTACTS_FILE, 'utf8'))); say('contacts loaded:', book.size); } catch { /* first run */ }
@@ -156,72 +163,111 @@ async function listGroups() {
 }
 
 async function resolveWaVersion() {
+  let fallback = lastKnownVersion;
   for (const fn of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
     if (typeof fn !== 'function') continue;
     try {
       const res = await fn({});
-      if (res?.version && (res.isLatest !== false)) return res.version;
-      if (res?.version && !version) version = res.version;
+      if (res?.version && res.isLatest !== false) {
+        lastKnownVersion = res.version;
+        return res.version;
+      }
+      if (res?.version && !fallback) {
+        fallback = res.version;
+      }
     } catch { /* try next */ }
   }
-  return undefined;
+  return fallback;
+}
+
+function scheduleReconnect(delayMs) {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    start().catch((e) => say('restart failed', e.message));
+  }, delayMs);
 }
 
 async function start() {
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  let version;
-  try { ({ version } = await fetchLatestBaileysVersion()); } catch { /* use the library default */ }
-  sock = makeWASocket({
-    auth: state, version, logger: log, browser: Browsers.macOS('Desktop'),
-    markOnlineOnConnect: false, syncFullHistory: false,
-  });
-  sock.ev.on('creds.update', saveCreds);
-  sock.ev.on('messages.upsert', handleUpsert);
-  sock.ev.on('messages.update', handleUpdates);
-  sock.ev.on('contacts.upsert', ingestContacts);
-  sock.ev.on('contacts.update', ingestContacts);
-  sock.ev.on('messaging-history.set', ({ contacts }) => ingestContacts(contacts));
-  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-    if (qr) {
-      lastQr = qr;
-      if (QR_KEY) say('QR ready: open  <this-bridge-domain>/qr?key=<your QR_KEY>  in a browser and scan the image.');
-      else say('QR ready, but QR_KEY is not set, so no /qr page. Set QR_KEY (any long random value) or use PAIRING_PHONE.');
-      if (PAIRING_PHONE && !pairingRequested && !sock.authState.creds.registered) {
-        pairingRequested = true;
-        try {
-          const code = await sock.requestPairingCode(PAIRING_PHONE.replace(/\D/g, ''));
-          say('PAIRING CODE:', code, ' -> WhatsApp > Linked devices > Link a device > "Link with phone number instead"');
-        } catch (e) { pairingRequested = false; say('could not get a pairing code:', e.message); }
+  if (startingPromise) return startingPromise;
+  startingPromise = (async () => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (sock) {
+      try { sock.ev.removeAllListeners?.(); } catch { /* ignore */ }
+      try { sock.end?.(); } catch { /* ignore */ }
+      sock = null;
+    }
+
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const version = await resolveWaVersion();
+    const currentSock = makeWASocket({
+      auth: state,
+      ...(version ? { version } : {}),
+      logger: log,
+      browser: Browsers.macOS('Desktop'),
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+    });
+    sock = currentSock;
+
+    currentSock.ev.on('creds.update', saveCreds);
+    currentSock.ev.on('messages.upsert', handleUpsert);
+    currentSock.ev.on('messages.update', handleUpdates);
+    currentSock.ev.on('contacts.upsert', ingestContacts);
+    currentSock.ev.on('contacts.update', ingestContacts);
+    currentSock.ev.on('messaging-history.set', ({ contacts }) => ingestContacts(contacts));
+    currentSock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+      if (currentSock !== sock) return;
+      if (qr) {
+        lastQr = qr;
+        if (QR_KEY) say('QR ready: open  <this-bridge-domain>/qr?key=<your QR_KEY>  in a browser and scan the image.');
+        else say('QR ready, but QR_KEY is not set, so no /qr page. Set QR_KEY (any long random value) or use PAIRING_PHONE.');
+        if (PAIRING_PHONE && !pairingRequested && !currentSock.authState.creds.registered) {
+          pairingRequested = true;
+          try {
+            const code = await currentSock.requestPairingCode(PAIRING_PHONE.replace(/\D/g, ''));
+            say('PAIRING CODE:', code, ' -> WhatsApp > Linked devices > Link a device > "Link with phone number instead"');
+          } catch (e) { pairingRequested = false; say('could not get a pairing code:', e.message); }
+        }
       }
-    }
-    if (connection === 'open') {
-      connected = true; lastQr = null; say('WhatsApp connected');
-      if (process.env.RESYNC_CONTACTS) {                          // one-time: fetch the saved contact names from the phone
-        const hard = process.env.RESYNC_CONTACTS === 'hard';
-        try {
-          if (hard) {
-            // Forget only the local "how far have I synced" record of the contacts collection (NOT the login).
-            // With no record, WhatsApp sends the complete address book again, like on a first link.
-            await sock.authState.keys.set({ 'app-state-sync-version': { critical_unblock_low: null } });
-            say('contact sync position cleared (you stay linked); asking WhatsApp for the full address book');
-          }
-          await sock.resyncAppState(['critical_unblock_low'], true);
-        } catch (e) { say('contact resync failed:', e.message); }
-        setTimeout(() => say('saved contact names known:', book.size), 45000);
+      if (connection === 'open') {
+        connected = true; lastQr = null; say('WhatsApp connected');
+        if (process.env.RESYNC_CONTACTS) {                          // one-time: fetch the saved contact names from the phone
+          const hard = process.env.RESYNC_CONTACTS === 'hard';
+          try {
+            if (hard) {
+              // Forget only the local "how far have I synced" record of the contacts collection (NOT the login).
+              // With no record, WhatsApp sends the complete address book again, like on a first link.
+              await currentSock.authState.keys.set({ 'app-state-sync-version': { critical_unblock_low: null } });
+              say('contact sync position cleared (you stay linked); asking WhatsApp for the full address book');
+            }
+            await currentSock.resyncAppState(['critical_unblock_low'], true);
+          } catch (e) { say('contact resync failed:', e.message); }
+          setTimeout(() => say('saved contact names known:', book.size), 45000);
+        }
+        if (!WHATSAPP_GROUP_ID) await listGroups();
+        else say('Watching group', WHATSAPP_GROUP_ID);
       }
-      if (!WHATSAPP_GROUP_ID) await listGroups();
-      else say('Watching group', WHATSAPP_GROUP_ID);
-    }
-    if (connection === 'close') {
-      connected = false;
-      pairingRequested = false;
-      const code = lastDisconnect?.error?.output?.statusCode;
-      say('WhatsApp connection closed, code', code);
-      if (code === DisconnectReason.loggedOut) {
-        say('LOGGED OUT. Delete the auth folder (' + AUTH_DIR + ') and restart to scan a new QR. Not reconnecting.');
-      } else { setTimeout(() => start().catch((e) => say('restart failed', e.message)), 3000); }
-    }
+      if (connection === 'close') {
+        connected = false;
+        pairingRequested = false;
+        const code = lastDisconnect?.error?.output?.statusCode;
+        const detail = lastDisconnect?.error?.output?.payload || lastDisconnect?.error?.message || '';
+        say('WhatsApp connection closed, code', code, detail ? JSON.stringify(detail) : '');
+        if (code === DisconnectReason.loggedOut) {
+          say('LOGGED OUT. Delete the auth folder (' + AUTH_DIR + ') and restart to scan a new QR. Not reconnecting.');
+        } else {
+          scheduleReconnect(code === 405 ? 8000 : 3000);
+        }
+      }
+    });
+  })().finally(() => {
+    startingPromise = null;
   });
+  return startingPromise;
 }
 
 // ── heartbeat: tells Flask the bridge is alive and connected ──
