@@ -155,6 +155,18 @@ async function listGroups() {
   } catch (e) { say('could not list groups:', e.message); }
 }
 
+async function resolveWaVersion() {
+  for (const fn of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
+    if (typeof fn !== 'function') continue;
+    try {
+      const res = await fn({});
+      if (res?.version && (res.isLatest !== false)) return res.version;
+      if (res?.version && !version) version = res.version;
+    } catch { /* try next */ }
+  }
+  return undefined;
+}
+
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   let version;
