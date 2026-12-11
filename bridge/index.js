@@ -87,7 +87,7 @@ const MEDIA_KEYS = ['imageMessage', 'videoMessage', 'audioMessage', 'documentMes
 
 async function handleUpsert({ messages, type }) {
   if (DEBUG) say('upsert type=' + type, 'count=' + messages.length);
-  if (type !== 'notify') return;                                    // ignore history sync
+  if (type !== 'notify' && type !== 'append') return;               // ignore history sync
   for (const msg of messages) {
     try {
       const key = msg.key || {};
@@ -95,27 +95,51 @@ async function handleUpsert({ messages, type }) {
         'kinds=' + Object.keys(msg.message || {}).join('|'), 'stub=' + (msg.messageStubType ?? '-'),
         'matchesGroup=' + (key.remoteJid === WHATSAPP_GROUP_ID));
       if (!msg.message || key.fromMe || key.remoteJid !== WHATSAPP_GROUP_ID) continue;   // only our group, never ourselves
-      const m = unwrap(msg.message);
-      if (m.reactionMessage) continue;
 
-      const pm = m.protocolMessage;
+      const rawMsg = msg.message;
+      const pm = rawMsg.protocolMessage || unwrap(rawMsg).protocolMessage;
       const senderJid = key.participant || '';
       const base = { ...senderInfo(key, msg.pushName), contact_name: book.lookup(senderJid, key.participantAlt) };
-      
-      // Fetch group name once for this message event
       const groupName = await getGroupName(key.remoteJid);
-      const ctx = m.extendedTextMessage?.contextInfo || {};
-      const text = m.conversation || m.extendedTextMessage?.text || '';
 
       if (pm) {                                                     // delete / edit of an earlier message
         const t = pm.type;
         const target = pm.key?.id;
         if (!target) continue;
         if (t === 0 || t === 'REVOKE') {
+          say('forwarding delete (protocolMessage) of message', target);
           post('/incoming', {
-            event: 'message', id: key.id, text, ts: toNum(msg.messageTimestamp) || Math.floor(Date.now() / 1000),
-            is_forwarded: !!ctx.isForwarded,
-            is_reply: !!ctx.quotedMessage || (ctx.mentionedJid || []).length > 0,
+            event: 'delete', id: target, ts: toNum(msg.messageTimestamp) || Math.floor(Date.now() / 1000),
+            group_id: key.remoteJid,
+            group_name: groupName,
+            ...base,
+          });
+        } else if (t === 14 || t === 'MESSAGE_EDIT' || pm.editedMessage) {
+          const editedInner = unwrap(pm.editedMessage?.message || pm.editedMessage || {});
+          const editedText = textOf(editedInner);
+          if (editedText.trim()) {
+            say('forwarding edit (protocolMessage) of message', target);
+            post('/incoming', {
+              event: 'edit', id: target, text: editedText,
+              ts: toNum(pm.timestampMs ? Number(pm.timestampMs) / 1000 : msg.messageTimestamp) || Math.floor(Date.now() / 1000),
+              group_id: key.remoteJid,
+              group_name: groupName,
+              ...base,
+            });
+          }
+        }
+        continue;
+      }
+
+      const topEdited = rawMsg.editedMessage?.message || rawMsg.editedMessage;
+      if (topEdited) {
+        const inner = unwrap(topEdited);
+        const editedText = textOf(inner);
+        if (editedText.trim()) {
+          say('forwarding edit (editedMessage) of message', key.id);
+          post('/incoming', {
+            event: 'edit', id: key.id, text: editedText,
+            ts: toNum(msg.messageTimestamp) || Math.floor(Date.now() / 1000),
             group_id: key.remoteJid,
             group_name: groupName,
             ...base,
@@ -123,7 +147,15 @@ async function handleUpsert({ messages, type }) {
         }
         continue;
       }
+
+      if (type !== 'notify') continue;
+
+      const m = unwrap(rawMsg);
+      if (m.reactionMessage) continue;
       if (MEDIA_KEYS.some((k) => m[k])) continue;                   // attachments: dropped here, never forwarded
+
+      const ctx = m.extendedTextMessage?.contextInfo || {};
+      const text = textOf(m);
       if (!text.trim()) continue;
       
       // Standard message forward
@@ -142,13 +174,19 @@ async function handleUpsert({ messages, type }) {
 }
 
 // Edits and deletes of earlier messages arrive here (not in messages.upsert) in Baileys 7.
-function handleUpdates(updates) {
+async function handleUpdates(updates) {
   for (const upd of updates) {
     try {
       if (DEBUG) say('update', 'jid=' + upd?.key?.remoteJid, 'id=' + upd?.key?.id, 'keys=' + Object.keys(upd?.update || {}).join('|'),
         'stub=' + (upd?.update?.messageStubType ?? '-'));
       const ev = updateToEvent(upd, WHATSAPP_GROUP_ID, Math.floor(Date.now() / 1000));
-      if (ev) { ev.contact_name = book.lookup(ev.sender_jid, upd.key?.participantAlt); say('forwarding', ev.event, 'of message', ev.id); post('/incoming', ev); }
+      if (ev) {
+        ev.contact_name = book.lookup(ev.sender_jid, upd.key?.participantAlt);
+        ev.group_id = upd.key.remoteJid;
+        ev.group_name = await getGroupName(upd.key.remoteJid);
+        say('forwarding', ev.event, 'of message', ev.id);
+        post('/incoming', ev);
+      }
     } catch (e) { say('update handling error:', e.message); }
   }
 }
@@ -239,8 +277,6 @@ async function start() {
           const hard = process.env.RESYNC_CONTACTS === 'hard';
           try {
             if (hard) {
-              // Forget only the local "how far have I synced" record of the contacts collection (NOT the login).
-              // With no record, WhatsApp sends the complete address book again, like on a first link.
               await currentSock.authState.keys.set({ 'app-state-sync-version': { critical_unblock_low: null } });
               say('contact sync position cleared (you stay linked); asking WhatsApp for the full address book');
             }
